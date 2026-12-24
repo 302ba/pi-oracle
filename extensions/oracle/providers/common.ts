@@ -118,8 +118,16 @@ const CHALLENGE_RE =
   /verify you are human|just a moment\.\.\.|checking your browser|cloudflare|security check|human verification|complete the captcha/i;
 const OUTAGE_RE =
   /bad gateway|service unavailable|temporarily unavailable|\b50[234]\b|we're experiencing exceptionally high demand|at capacity|overloaded|too many requests|rate limit exceeded/i;
+export const CHATGPT_CONTEXT_FULL_PATTERN =
+  "context window full|start a new chat with an automatic summary of this conversation|maximum length for this conversation|conversation has reached (?:its|the) maximum length|reached the maximum length";
+const CHATGPT_CONTEXT_FULL_RE = new RegExp(CHATGPT_CONTEXT_FULL_PATTERN, "i");
+export const CHATGPT_MESSAGE_TOO_LONG_PATTERN =
+  "message you submitted was too long|message is too long|prompt is too long|exceeds? (?:the )?(?:maximum )?message length";
+const CHATGPT_MESSAGE_TOO_LONG_RE = new RegExp(CHATGPT_MESSAGE_TOO_LONG_PATTERN, "i");
 const UPLOAD_ERROR_RE =
   /unable to upload|could not upload|failed upload|upload failed|files\.oaiusercontent\.com|please ensure your network settings allow access to this site|too large|unsupported(?:\s+file)?|file\s+.*failed/i;
+const UPLOAD_QUOTA_RE =
+  /file upload limit|upload limit|reached (?:your|the) (?:daily |hourly )?(?:file )?upload limit|too many files uploaded|limit for file uploads|upgrade to plus.*upload/i;
 
 export function classifyPageReadiness(info: {
   authenticated: boolean;
@@ -130,7 +138,8 @@ export function classifyPageReadiness(info: {
   hasModelButton: boolean;
 }): PageReadinessState {
   // Authenticated pages with rendered composer + model controls are live app views, never interstitials.
-  if (info.authenticated && info.hasComposer && info.hasModelButton) return "ready";
+//  if (info.authenticated && info.hasComposer && info.hasModelButton) return "ready";
+  if (info.authenticated && info.hasComposer) return "ready";
   if (CHALLENGE_RE.test(info.bodyText)) return "challenge";
   if (
     info.authReason === "login_required" ||
@@ -140,6 +149,26 @@ export function classifyPageReadiness(info: {
   }
   if (OUTAGE_RE.test(info.bodyText)) return "outage";
   return "loading";
+}
+
+export function detectChatGptContextFullText(candidates: ReadonlyArray<string>): string | undefined {
+  for (const raw of candidates) {
+    for (const line of raw.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (trimmed && CHATGPT_CONTEXT_FULL_RE.test(trimmed)) return trimmed;
+    }
+  }
+  return undefined;
+}
+
+export function detectChatGptMessageTooLongText(candidates: ReadonlyArray<string>): string | undefined {
+  for (const raw of candidates) {
+    for (const line of raw.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (trimmed && CHATGPT_MESSAGE_TOO_LONG_RE.test(trimmed)) return trimmed;
+    }
+  }
+  return undefined;
 }
 
 export function detectUploadErrorText(info: {
@@ -153,6 +182,21 @@ export function detectUploadErrorText(info: {
   for (const line of info.formText.split(/\r?\n/)) {
     const trimmed = line.trim();
     if (trimmed && UPLOAD_ERROR_RE.test(trimmed)) return trimmed;
+  }
+  return undefined;
+}
+
+export function detectUploadQuotaErrorText(info: {
+  formText: string;
+  newAlerts: ReadonlyArray<string>;
+}): string | undefined {
+  for (const alert of info.newAlerts) {
+    const trimmed = alert.trim();
+    if (trimmed && UPLOAD_QUOTA_RE.test(trimmed)) return trimmed;
+  }
+  for (const line of info.formText.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (trimmed && UPLOAD_QUOTA_RE.test(trimmed)) return trimmed;
   }
   return undefined;
 }

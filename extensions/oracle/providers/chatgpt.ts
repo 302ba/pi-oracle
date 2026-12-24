@@ -5,12 +5,16 @@ import { probeProviderAuthInPage } from "../auth.ts";
 import type { BrowserSession } from "../browser.ts";
 import type { ChatGptTier } from "../config.ts";
 import {
+  CHATGPT_CONTEXT_FULL_PATTERN,
+  CHATGPT_MESSAGE_TOO_LONG_PATTERN,
   CHATGPT_UPLOAD_TIMEOUT_MS,
   DEFAULT_UI_WAIT_MS,
   READ_TURN_MARKDOWN_JS,
   captureArtifactsOrWarn,
   classifyPageReadiness,
+  detectChatGptContextFullText,
   detectUploadErrorText,
+  detectUploadQuotaErrorText,
   extractChatGptConversation,
   isSendAccepted,
   isTurnComplete,
@@ -20,6 +24,9 @@ import {
   waitUntil,
 } from "./common.ts";
 import type { DownloadedArtifact, ProviderDriver, ProviderRunContext, ProviderRunResult } from "./types.ts";
+
+const CHATGPT_HYDRATION_TIMEOUT_MS = 30_000;
+const CHATGPT_HYDRATION_OBSERVE_MS = 20_000;
 
 export const CHATGPT_TIER_STEP: Readonly<Record<ChatGptTier, number>> = Object.freeze({
   instant: 0,
@@ -41,6 +48,8 @@ interface ChatGptBaseline {
   headingCount: number;
   copyCount: number;
   alertCount: number;
+  lastTurnKey: string;
+  contextFullBanner?: string;
 }
 
 export interface ChatGptSliderState {
@@ -94,10 +103,15 @@ interface ChatGptTurnSnapshot {
   url: string;
   headingCount: number;
   copyCount: number;
+  hasTurnKeyIdentity: boolean;
+  hasNewTurn: boolean;
+  latestHasCopy: boolean;
   isGenerating: boolean;
   latestText: string;
   latestArtifactCount: number;
   errorBanner?: string;
+  contextFullBanner?: string;
+  messageTooLongBanner?: string;
 }
 
 const READ_ASSISTANT_TURNS_JS = `
@@ -109,17 +123,133 @@ const READ_ASSISTANT_TURNS_JS = `
     Array.from(assistantTurn(heading)?.querySelectorAll('button[aria-label="Copy"]') || [])
   ));`;
 
+const READ_CONTEXT_FULL_NOTICE_JS = `
+  const readContextFullNotice = (contextRe) => {
+    const nodes = Array.from(document.querySelectorAll('form aside[role="status"], [role="alert"], .text-token-text-error'))
+      .filter((el) => !el.closest('[data-turn-key], article'));
+    for (const el of nodes) {
+      const line = (el.innerText || el.textContent || "").split(/\\r?\\n/).map((s) => s.trim()).find((s) => contextRe.test(s));
+      if (line) return line;
+    }
+    return "";
+  };`;
+
+async function waitForConversationHydration(
+  session: BrowserSession,
+  signal: AbortSignal,
+  log: (line: string) => Promise<void>,
+): Promise<void> {
+  const readHydrationState = () =>
+    session.evalJson<{ loading: boolean; hasTurns: boolean; contextFullBanner?: string }>(
+      `(() => {
+        ${READ_ASSISTANT_TURNS_JS}
+        ${READ_CONTEXT_FULL_NOTICE_JS}
+        const contextRe = new RegExp(${JSON.stringify(CHATGPT_CONTEXT_FULL_PATTERN)}, "i");
+        const loading = Boolean(document.querySelector('[aria-label="Loading ChatGPT conversation"]'));
+        const hasTurns =
+          document.querySelectorAll(
+            '[data-turn-key], article[data-testid*="conversation-turn"], [data-message-author-role="assistant"], [data-message-author-role="user"]',
+          ).length > 0 || headings.length > 0;
+        const contextFullBanner = readContextFullNotice(contextRe);
+        return JSON.stringify({ loading, hasTurns, contextFullBanner: contextFullBanner || undefined });
+      })()`,
+      { signal },
+    );
+
+  let sawLoading = false;
+  let postLoadingQuietPolls = 0;
+  let turnsQuietSince: number | undefined;
+  let turnsQuietPolls = 0;
+  let lastState: { loading: boolean; hasTurns: boolean } = { loading: false, hasTurns: false };
+
+  try {
+    await waitUntil<boolean>(
+      async () => {
+        const state = await readHydrationState();
+        lastState = { loading: state.loading, hasTurns: state.hasTurns };
+
+        // Always fail fast if the context-full notice appears at any point during hydration.
+        if (state.contextFullBanner) {
+          throw new Error(`ChatGPT conversation context full: ${state.contextFullBanner}`);
+        }
+
+        if (state.loading) {
+          if (!sawLoading) {
+            sawLoading = true;
+            await log("Waiting for ChatGPT conversation hydration to finish before baseline capture.");
+          }
+          postLoadingQuietPolls = 0;
+          turnsQuietSince = undefined;
+          turnsQuietPolls = 0;
+          return undefined;
+        }
+
+        // Path 1: Loading indicator was observed and has now disappeared ->
+        // require two consecutive non-loading polls (500ms apart).
+        if (sawLoading) {
+          postLoadingQuietPolls += 1;
+          return postLoadingQuietPolls >= 2 ? true : undefined;
+        }
+
+        // Path 2: Loading indicator has not been observed ->
+        // require actual conversation turns to remain mounted without loading for the
+        // 20-second observation window (CHATGPT_HYDRATION_OBSERVE_MS) across >= 2 polls.
+        if (state.hasTurns) {
+          const now = Date.now();
+          if (turnsQuietSince === undefined) {
+            turnsQuietSince = now;
+            turnsQuietPolls = 1;
+            return undefined;
+          }
+          turnsQuietPolls += 1;
+          if (turnsQuietPolls >= 2 && now - turnsQuietSince >= CHATGPT_HYDRATION_OBSERVE_MS) {
+            return true;
+          }
+          return undefined;
+        }
+
+        // Neither loading nor turns observed yet (composer alone is never sufficient).
+        turnsQuietSince = undefined;
+        turnsQuietPolls = 0;
+        return undefined;
+      },
+      {
+        timeoutMs: CHATGPT_HYDRATION_TIMEOUT_MS,
+        pollMs: 500,
+        signal,
+        description: "ChatGPT conversation hydration",
+      },
+    );
+  } catch (error) {
+    if (error instanceof Error && /^Timed out waiting for ChatGPT conversation hydration/.test(error.message)) {
+      throw new Error(
+        `ChatGPT conversation hydration did not finish within ${Math.round(CHATGPT_HYDRATION_TIMEOUT_MS / 1000)}s (sawLoading=${sawLoading}, loading=${lastState.loading}, hasTurns=${lastState.hasTurns}); prompt was not submitted.`,
+      );
+    }
+    throw error;
+  }
+}
+
 async function readBaseline(session: BrowserSession, signal: AbortSignal): Promise<ChatGptBaseline> {
   return session.evalJson<ChatGptBaseline>(
     `(() => {
       ${READ_ASSISTANT_TURNS_JS}
+      ${READ_CONTEXT_FULL_NOTICE_JS}
+      const contextRe = new RegExp(${JSON.stringify(CHATGPT_CONTEXT_FULL_PATTERN)}, "i");
+      const msgTooLongRe = new RegExp(${JSON.stringify(CHATGPT_MESSAGE_TOO_LONG_PATTERN)}, "i");
+      const lastHeading = headings[headings.length - 1];
+      const lastTurnKey = (lastHeading ? assistantTurn(lastHeading)?.getAttribute("data-turn-key") : "") || "";
       const alerts = Array.from(document.querySelectorAll('[role="alert"], .text-token-text-error'))
+        .filter((el) => !el.closest('[data-turn-key], article'))
         .map((el) => (el.textContent || "").trim())
-        .filter((t) => /something went wrong|reached your|network error|try again|error generating/i.test(t));
+        .filter((t) => /something went wrong|reached your|network error|try again|error generating/i.test(t) || msgTooLongRe.test(t));
+      const contextFullBanner = readContextFullNotice(contextRe);
       return JSON.stringify({
         headingCount: headings.length,
         copyCount: copies.size,
         alertCount: alerts.length,
+        lastTurnKey,
+        contextFullBanner: contextFullBanner || undefined,
       });
     })()`,
     { signal },
@@ -261,7 +391,7 @@ async function uploadArchive(
 
   await log(`Uploading archive ${filename} via ${inputSelector}`);
   const { alertCount: baselineAlertCount } = await session.evalJson<{ alertCount: number }>(
-    `(() => JSON.stringify({ alertCount: document.querySelectorAll('[role="alert"]').length }))()`,
+    `(() => JSON.stringify({ alertCount: document.querySelectorAll('[role="alert"], [role="dialog"]').length }))()`,
     { signal },
   );
   await session.upload(inputSelector, archivePath, { signal, timeoutMs: CHATGPT_UPLOAD_TIMEOUT_MS });
@@ -282,7 +412,7 @@ async function uploadArchive(
           const formText = (form.innerText || form.textContent || "");
           const textHasFile = formText.includes(name);
           const progress = Boolean(form.querySelector('[role="progressbar"], [aria-busy="true"]'));
-          const newAlerts = Array.from(document.querySelectorAll('[role="alert"]'))
+          const newAlerts = Array.from(document.querySelectorAll('[role="alert"], [role="dialog"]'))
             .slice(baseAlerts)
             .map((el) => (el.textContent || "").trim())
             .filter(Boolean);
@@ -295,6 +425,8 @@ async function uploadArchive(
         })(${JSON.stringify(filename)}, ${baselineAlertCount})`,
         { signal },
       );
+      const uploadQuotaErr = detectUploadQuotaErrorText({ formText: ready.formText, newAlerts: ready.newAlerts });
+      if (uploadQuotaErr) throw new Error(`ChatGPT upload quota reached: ${uploadQuotaErr}`);
       const uploadErr = detectUploadErrorText({ formText: ready.formText, newAlerts: ready.newAlerts });
       if (uploadErr) throw new Error(`ChatGPT rejected archive upload: ${uploadErr}`);
       return ready.attached && !ready.uploading ? true : undefined;
@@ -368,24 +500,35 @@ async function fillAndSendPrompt(
 
 async function readTurnSnapshot(
   session: BrowserSession,
-  baselineHeadings: number,
-  baselineAlerts: number,
+  baseline: ChatGptBaseline,
   signal: AbortSignal,
 ): Promise<ChatGptTurnSnapshot> {
   return session.evalJson<ChatGptTurnSnapshot>(
-    `((baseHeadings, baseAlerts) => {
+    `((baseHeadings, baseAlerts, baseLastTurnKey) => {
       ${READ_ASSISTANT_TURNS_JS}
+      ${READ_CONTEXT_FULL_NOTICE_JS}
       const stopBtn = Array.from(document.querySelectorAll(
         'button[data-testid="stop-button"], [data-composer-trailing-controls] button[aria-label="Stop" i], ' +
         ':is(main, form) button:is([aria-label="Stop generating" i], [aria-label="Stop streaming" i])',
       )).find((btn) => btn.offsetParent !== null);
 
+      const lastHeading = headings[headings.length - 1];
+      const turnRoot = lastHeading ? assistantTurn(lastHeading) : null;
+      const lastTurnKey = turnRoot?.getAttribute("data-turn-key") || "";
+      const hasTurnKeyIdentity = Boolean(baseLastTurnKey && lastTurnKey);
+      const hasNewTurn = hasTurnKeyIdentity
+        ? lastTurnKey !== baseLastTurnKey
+        : headings.length > baseHeadings;
+      const latestHasCopy = Boolean(hasNewTurn && turnRoot?.querySelector('button[aria-label="Copy"]'));
+
+      const contextRe = new RegExp(${JSON.stringify(CHATGPT_CONTEXT_FULL_PATTERN)}, "i");
+      const msgTooLongRe = new RegExp(${JSON.stringify(CHATGPT_MESSAGE_TOO_LONG_PATTERN)}, "i");
       let latestText = "";
       let latestArtifactCount = 0;
       let turnErrorBanner = "";
-      if (headings.length > baseHeadings) {
-        const lastHeading = headings[headings.length - 1];
-        const turnRoot = assistantTurn(lastHeading);
+      let contextFullBanner = readContextFullNotice(contextRe);
+      let messageTooLongBanner = "";
+      if (hasNewTurn && lastHeading) {
         const container =
           lastHeading.nextElementSibling ||
           lastHeading.closest("article")?.querySelector('[data-message-author-role="assistant"]') ||
@@ -398,20 +541,34 @@ async function readTurnSnapshot(
             ),
           );
           latestArtifactCount = artifactNodes.size;
-          const turnErr = Array.from(turnRoot.querySelectorAll('[role="alert"], .text-token-text-error'))
-            .map((el) => (el.textContent || "").trim())
-            .find((t) => /something went wrong|reached your|network error|try again|error generating|regenerate/i.test(t));
+          const turnAlerts = Array.from(turnRoot.querySelectorAll('[role="alert"], .text-token-text-error'))
+            .map((el) => (el.textContent || "").trim());
+          if (!contextFullBanner) {
+            const turnCtx = turnAlerts.find((t) => contextRe.test(t));
+            if (turnCtx) contextFullBanner = turnCtx;
+          }
+          const turnTooLong = turnAlerts.find((t) => msgTooLongRe.test(t));
+          if (turnTooLong) messageTooLongBanner = turnTooLong;
+          const turnErr = turnAlerts.find((t) =>
+            /something went wrong|reached your|network error|try again|error generating|regenerate/i.test(t)
+          );
           if (turnErr) turnErrorBanner = turnErr;
         }
       }
 
       let errorEl = turnErrorBanner;
-      if (!errorEl && headings.length <= baseHeadings) {
+      if (!errorEl && !hasNewTurn) {
         const docAlerts = Array.from(document.querySelectorAll('[role="alert"], .text-token-text-error'))
+          .filter((el) => !el.closest('[data-turn-key], article'))
           .map((el) => (el.textContent || "").trim())
-          .filter((t) => /something went wrong|reached your|network error|try again|error generating/i.test(t));
+          .filter((t) => /something went wrong|reached your|network error|try again|error generating/i.test(t) || msgTooLongRe.test(t));
         if (docAlerts.length > baseAlerts) {
-          errorEl = docAlerts[docAlerts.length - 1] || "";
+          const latestDocAlert = docAlerts[docAlerts.length - 1] || "";
+          if (!messageTooLongBanner && msgTooLongRe.test(latestDocAlert)) {
+            messageTooLongBanner = latestDocAlert;
+          } else {
+            errorEl = latestDocAlert;
+          }
         }
       }
 
@@ -419,12 +576,17 @@ async function readTurnSnapshot(
         url: location.href,
         headingCount: headings.length,
         copyCount: copies.size,
+        hasTurnKeyIdentity,
+        hasNewTurn,
+        latestHasCopy,
         isGenerating: Boolean(stopBtn),
         latestText,
         latestArtifactCount,
         errorBanner: errorEl || undefined,
+        contextFullBanner: contextFullBanner || undefined,
+        messageTooLongBanner: messageTooLongBanner || undefined,
       });
-    })(${baselineHeadings}, ${baselineAlerts})`,
+    })(${baseline.headingCount}, ${baseline.alertCount}, ${JSON.stringify(baseline.lastTurnKey)})`,
     { signal },
   );
 }
@@ -576,15 +738,32 @@ export const chatgptDriver: ProviderDriver = {
     const auth = await waitUntil(
       async () => {
         const probe = await probeProviderAuthInPage(session, "chatgpt", signal);
-        const page = await session.evalJson<{ url: string; bodyText: string; hasComposer: boolean; hasModelButton: boolean }>(
-          `(() => JSON.stringify({
-            url: location.href,
-            bodyText: (document.body?.innerText || "").slice(0, 2000),
-            hasComposer: Boolean(document.querySelector('#prompt-textarea, [aria-label="Ask ChatGPT"], form [contenteditable="true"]')),
-            hasModelButton: Boolean(document.querySelector('button[aria-label="Select ChatGPT model"]')),
-          }))()`,
+        const page = await session.evalJson<{
+          url: string;
+          bodyText: string;
+          hasComposer: boolean;
+          hasModelButton: boolean;
+          noticeTexts: string[];
+        }>(
+          `(() => {
+            const notices = Array.from(document.querySelectorAll('form aside[role="status"], [role="alert"], .text-token-text-error'))
+              .filter((el) => !el.closest('[data-turn-key], article'))
+              .map((el) => (el.innerText || el.textContent || "").trim())
+              .filter(Boolean);
+            return JSON.stringify({
+              url: location.href,
+              bodyText: (document.body?.innerText || "").slice(0, 2000),
+              hasComposer: Boolean(document.querySelector('#prompt-textarea, [aria-label="Ask ChatGPT"], form [contenteditable="true"]')),
+              hasModelButton: Boolean(document.querySelector('button[aria-label="Select ChatGPT model"]')),
+              noticeTexts: notices,
+            });
+          })()`,
           { signal },
         );
+        const contextFullErr = probe.authenticated ? detectChatGptContextFullText(page.noticeTexts) : undefined;
+        if (contextFullErr) {
+          throw new Error(`ChatGPT conversation context full: ${contextFullErr}`);
+        }
         const state = classifyPageReadiness({
           authenticated: probe.authenticated,
           authReason: probe.reason,
@@ -615,10 +794,8 @@ export const chatgptDriver: ProviderDriver = {
     );
     await log(`Verified ChatGPT auth (${auth.accountHint ?? "signed in"}).`);
 
-    const baseline = await readBaseline(session, signal);
-
-    await onPhase("selecting_model");
-    await selectChatGptTier(session, tier, signal, log);
+    // await onPhase("selecting_model");
+    // await selectChatGptTier(session, tier, signal, log);
 
     if (archivePath) {
       await onPhase("uploading");
@@ -626,22 +803,38 @@ export const chatgptDriver: ProviderDriver = {
     }
 
     await onPhase("awaiting_response");
+    const isFollowUp = Boolean(job.chatUrl);
     const preSendUrl = await session.getUrl({ signal }).catch(() => targetUrl);
+    if (isFollowUp) {
+      await waitForConversationHydration(session, signal, log);
+    }
+    const baseline = await readBaseline(session, signal);
+    if (baseline.contextFullBanner) {
+      throw new Error(`ChatGPT conversation context full: ${baseline.contextFullBanner}`);
+    }
     await fillAndSendPrompt(session, prompt, signal);
     await log("Prompt submitted to ChatGPT.");
 
     // Delete local archive only after submission has actually taken effect.
-    const isFollowUp = Boolean(job.chatUrl);
     await waitUntil<boolean>(
       async () => {
-        const snap = await readTurnSnapshot(session, baseline.headingCount, baseline.alertCount, signal);
+        const snap = await readTurnSnapshot(session, baseline, signal);
+        if (snap.contextFullBanner && !snap.isGenerating) {
+          throw new Error(`ChatGPT conversation context full: ${snap.contextFullBanner}`);
+        }
+        if (snap.messageTooLongBanner && !snap.isGenerating) {
+          throw new Error(`ChatGPT message too long: ${snap.messageTooLongBanner}`);
+        }
+        if (snap.errorBanner && !snap.isGenerating) {
+          throw new Error(`ChatGPT error: ${snap.errorBanner}`);
+        }
         if (
           isSendAccepted({
             isFollowUp,
             preSendUrl,
             currentUrl: snap.url,
             isGenerating: snap.isGenerating,
-            hasNewTurn: snap.headingCount > baseline.headingCount,
+            hasNewTurn: snap.hasNewTurn,
           })
         ) {
           return true;
@@ -658,24 +851,30 @@ export const chatgptDriver: ProviderDriver = {
 
     const finalSnap = await waitUntil<ChatGptTurnSnapshot>(
       async () => {
-        const snap = await readTurnSnapshot(session, baseline.headingCount, baseline.alertCount, signal);
+        const snap = await readTurnSnapshot(session, baseline, signal);
         const conv = extractChatGptConversation(snap.url);
         if (conv.conversationId && conv.chatUrl !== recordedUrl) {
           recordedUrl = conv.chatUrl;
           await onConversation(conv);
         }
 
+        if (snap.contextFullBanner && !snap.isGenerating) {
+          throw new Error(`ChatGPT conversation context full: ${snap.contextFullBanner}`);
+        }
+        if (snap.messageTooLongBanner && !snap.isGenerating) {
+          throw new Error(`ChatGPT message too long: ${snap.messageTooLongBanner}`);
+        }
         if (snap.errorBanner && !snap.isGenerating) {
           throw new Error(`ChatGPT error: ${snap.errorBanner}`);
         }
 
         const ready = isTurnComplete({
           isGenerating: snap.isGenerating,
-          hasNewTurn: snap.headingCount > baseline.headingCount,
-          copyReady: snap.copyCount > baseline.copyCount,
+          hasNewTurn: snap.hasNewTurn,
+          copyReady: snap.latestHasCopy || (!snap.hasTurnKeyIdentity && snap.copyCount > baseline.copyCount),
           latestText: snap.latestText,
           latestArtifactCount: snap.latestArtifactCount,
-          errorBanner: snap.errorBanner,
+          errorBanner: snap.contextFullBanner ?? snap.messageTooLongBanner ?? snap.errorBanner,
         });
         const signature = `${snap.latestText}\0${snap.latestArtifactCount}`;
 
