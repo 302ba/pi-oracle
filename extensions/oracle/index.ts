@@ -368,6 +368,20 @@ export default function oracleExtension(pi: ExtensionAPI): void {
       let provider: OracleProvider;
       let followUpJob: OracleJob | undefined;
 
+      if (params.followUpJobId?.trim() && params.chatGptConversationId?.trim()) {
+        const payload = {
+          ready: false,
+          blocker: "Cannot specify both followUpJobId and chatGptConversationId.",
+          nextStep: "Pass either followUpJobId or chatGptConversationId, or omit both to start a fresh conversation.",
+        };
+        return {
+          content: [{ type: "text", text: `${payload.blocker} ${payload.nextStep}` }],
+          details: payload,
+          structuredContent: payload,
+          isError: true,
+        };
+      }
+
       if (typeof params.provider === "string" && params.provider.trim().toLowerCase() === "grok" && params.chatGptConversationId) {
         const payload = {
           ready: false,
@@ -521,6 +535,11 @@ export default function oracleExtension(pi: ExtensionAPI): void {
           description: 'Project-relative files or directories to archive (e.g. ["."], ["src", "package.json"]). Optional on follow-ups.',
         }),
       ),
+      allowTextOnly: Type.Optional(
+        Type.Boolean({
+          description: "Explicitly allow a fresh job without `files` (for text-only handoffs or when upload quota is exhausted). Defaults to false.",
+        }),
+      ),
       provider: Type.Optional(StringEnum([...ORACLE_PROVIDERS], { description: "Provider: chatgpt or grok." })),
       tier: Type.Optional(
         StringEnum([...CHATGPT_TIERS], {
@@ -556,6 +575,14 @@ export default function oracleExtension(pi: ExtensionAPI): void {
       let followUpToJobId: string | undefined;
       let chatUrl: string | undefined;
       let conversationId: string | undefined;
+
+      if (params.followUpJobId?.trim() && params.chatGptConversationId?.trim()) {
+        const err = {
+          code: "conflicting_conversation_target",
+          message: "Cannot specify both followUpJobId and chatGptConversationId. Pass only one target, or omit both to start a fresh conversation.",
+        };
+        return { content: [{ type: "text", text: err.message }], details: err, structuredContent: err, isError: true };
+      }
 
       if (typeof params.provider === "string" && params.provider.trim().toLowerCase() === "grok" && params.chatGptConversationId) {
         const err = { code: "provider_mismatch", message: "A ChatGPT conversation ID requires ChatGPT as the provider." };
@@ -650,11 +677,12 @@ export default function oracleExtension(pi: ExtensionAPI): void {
 
       const requestedFiles = params.files?.filter((f) => f.trim().length > 0) ?? [];
       const isFollowUp = Boolean(followUpToJobId || chatUrl);
-      if (!isFollowUp && requestedFiles.length === 0) {
+      const allowTextOnly = params.allowTextOnly === true;
+      if (!isFollowUp && requestedFiles.length === 0 && !allowTextOnly) {
         const err = {
           code: "files_required",
           message:
-            'Fresh Oracle jobs require at least one path in `files` (for example `["."]` or specific project files). Only same-thread follow-ups may omit `files`.',
+            'Fresh Oracle jobs require at least one path in `files` (for example `["."]` or specific project files). Only same-thread follow-ups or fresh jobs with `allowTextOnly: true` may omit `files`.',
         };
         return { content: [{ type: "text", text: err.message }], details: err, structuredContent: err, isError: true };
       }
