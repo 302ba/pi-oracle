@@ -16,7 +16,10 @@ import {
 import {
   canonicalizeGrokUrl,
   classifyPageReadiness,
+  detectChatGptContextFullText,
+  detectChatGptMessageTooLongText,
   detectUploadErrorText,
+  detectUploadQuotaErrorText,
   extractChatGptConversation,
   isGrokStopLabel,
   isSendAccepted,
@@ -225,6 +228,10 @@ test("classifyPageReadiness distinguishes ready, login_required, challenge, outa
     "ready",
   );
   assert.equal(
+    classifyPageReadiness({ authenticated: true, bodyText: "Ask anything", hasComposer: true, hasModelButton: false }),
+    "ready",
+  );
+  assert.equal(
     classifyPageReadiness({
       authenticated: true,
       bodyText: "User: debug Cloudflare captcha verification error in our Worker",
@@ -288,6 +295,39 @@ test("classifyPageReadiness distinguishes ready, login_required, challenge, outa
     /Unable to upload/i,
   );
   assert.equal(detectUploadErrorText({ formText: "context.tar.zst\nAsk anything", newAlerts: [] }), undefined);
+});
+
+test("ChatGPT context-full, message-too-long, and upload-quota text detectors stay distinct", () => {
+  assert.equal(
+    detectChatGptContextFullText([
+      "Context window full\nStart a new chat with an automatic summary of this conversation, or upgrade to continue here.",
+    ]),
+    "Context window full",
+  );
+  assert.equal(
+    detectChatGptContextFullText(["The message you submitted was too long."]),
+    undefined,
+  );
+  assert.equal(
+    detectChatGptContextFullText(["You have reached your file upload limit."]),
+    undefined,
+  );
+
+  assert.equal(
+    detectChatGptMessageTooLongText(["The message you submitted was too long."]),
+    "The message you submitted was too long.",
+  );
+  assert.equal(detectChatGptMessageTooLongText(["Context window full"]), undefined);
+
+  assert.match(
+    detectUploadQuotaErrorText({ formText: "", newAlerts: ["You have reached your daily file upload limit."] }) ?? "",
+    /file upload limit/i,
+  );
+  assert.match(
+    detectUploadQuotaErrorText({ formText: "context.tar.zst\nFile upload limit reached. Upgrade to Plus to upload more.", newAlerts: [] }) ?? "",
+    /file upload limit/i,
+  );
+  assert.equal(detectUploadQuotaErrorText({ formText: "Unable to upload context.tar.zst", newAlerts: [] }), undefined);
 });
 
 test("provider drivers read completed turns through real Chromium DOM", { timeout: 60_000 }, async (t) => {
@@ -448,6 +488,7 @@ test("ChatGPT and Grok drivers preserve completed response with warnings when ar
   });
 
   let chatGptSent = false;
+  let chatGptHydrationPolls = 0;
   const chatGptSession = {
     sessionName: "test-chatgpt",
     open: async () => undefined,
@@ -460,7 +501,13 @@ test("ChatGPT and Grok drivers preserve completed response with warnings when ar
     run: async () => ({ stdout: "", stderr: "", code: 0 }),
     evalJson: async (js: string) => {
       if (js.includes("waiting_for_session")) return { authenticated: true, accountHint: "test@example.com" };
-      if (js.includes("hasModelButton")) return { bodyText: "Ask anything", hasComposer: true, hasModelButton: true };
+      if (js.includes("hasModelButton")) {
+        return { bodyText: "Ask anything", hasComposer: true, hasModelButton: true, noticeTexts: [] };
+      }
+      if (js.includes("Loading ChatGPT conversation")) {
+        chatGptHydrationPolls += 1;
+        return { loading: chatGptHydrationPolls === 1, hasTurns: true };
+      }
       if (js.includes('role="slider"')) return { found: true, min: 0, max: 4, now: 0, announcement: "Instant, 1 of 5" };
       if (js.includes("send-button")) return { selector: 'button[data-testid="send-button"]' };
       if (js.includes("latestArtifactCount")) {
@@ -469,11 +516,14 @@ test("ChatGPT and Grok drivers preserve completed response with warnings when ar
           isGenerating: false,
           headingCount: chatGptSent ? 1 : 0,
           copyCount: chatGptSent ? 1 : 0,
+          hasTurnKeyIdentity: false,
+          hasNewTurn: chatGptSent,
+          latestHasCopy: chatGptSent,
           latestText: chatGptSent ? "Completed ChatGPT answer" : "",
           latestArtifactCount: 0,
         };
       }
-      if (js.includes("headingCount")) return { headingCount: 0, copyCount: 0, alertCount: 0 };
+      if (js.includes("headingCount")) return { headingCount: 0, copyCount: 0, alertCount: 0, lastTurnKey: "" };
       if (js.includes("a[download]") || js.includes("candidate")) throw new Error("Execution context was destroyed");
       return { ok: true };
     },
