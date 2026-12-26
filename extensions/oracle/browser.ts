@@ -24,6 +24,7 @@ const require = createRequire(import.meta.url);
 const AGENT_BROWSER_CONFIG_PATH = fileURLToPath(new URL("./agent-browser.json", import.meta.url));
 const DEFAULT_COMMAND_TIMEOUT_MS = 60_000;
 const INSTALL_COMMAND_TIMEOUT_MS = 300_000;
+const EVAL_STDIN_THRESHOLD = 8_000;
 
 const SCRUBBED_BROWSER_ENV_KEYS = new Set([
   "SWEET_COOKIE_CHROME_SAFE_STORAGE_PASSWORD",
@@ -519,6 +520,7 @@ export interface ExecOptions {
   allowFailure?: boolean;
   env?: NodeJS.ProcessEnv;
   platform?: NodeJS.Platform;
+  stdin?: string;
 }
 
 export interface BrowserLaunchOptions {
@@ -704,8 +706,13 @@ export async function runAgentBrowser(
       },
     );
 
-    // Close stdin immediately so stdin-reading commands receive EOF instead of hanging.
-    child.stdin?.end();
+    if (options.stdin !== undefined) {
+      child.stdin?.on("error", () => undefined);
+      child.stdin?.end(options.stdin, "utf8");
+    } else {
+      // Close stdin immediately so stdin-reading commands receive EOF instead of hanging.
+      child.stdin?.end();
+    }
 
     const terminateChild = () => {
       if (child.exitCode !== null || child.signalCode !== null) return;
@@ -818,7 +825,10 @@ export class BrowserSession {
   }
 
   async evalRaw(js: string, opts?: ExecOptions): Promise<string> {
-    const res = await runAgentBrowser([...this.sessionArgs(), "eval", js], opts);
+    const res =
+      js.length > EVAL_STDIN_THRESHOLD
+        ? await runAgentBrowser([...this.sessionArgs(), "eval", "--stdin"], { ...opts, stdin: js })
+        : await runAgentBrowser([...this.sessionArgs(), "eval", js], opts);
     return res.stdout.trim();
   }
 

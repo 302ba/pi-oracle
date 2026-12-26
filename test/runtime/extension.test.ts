@@ -510,6 +510,121 @@ test("extension registers tools, commands, completions, prompt guidance, codemod
     await cancelJob(followUpId);
     await cleanJobDir(followUpId);
 
+    const makePriorJob = async (
+      id: string,
+      provider: "chatgpt" | "grok",
+      chatUrl: string,
+      conversationId?: string,
+    ) => {
+      const record = await createJobRecord({
+        id,
+        provider,
+        tier: provider === "chatgpt" ? "instant" : undefined,
+        mode: provider === "grok" ? "auto" : undefined,
+        cwd: projectDir,
+        prompt: `Prior ${id}`,
+        config: DEFAULT_ORACLE_CONFIG,
+      });
+      await writeJsonAtomic(getJobJsonPath(record.jobDir), {
+        ...record.job,
+        status: "complete",
+        phase: "complete",
+        chatUrl,
+        conversationId,
+      });
+      return record;
+    };
+
+    await t.test("Task 3 rejects legacy ChatGPT root URL and invalid non-root URL on preflight and submit", async () => {
+      for (const [label, badUrl] of [
+        ["root", "https://chatgpt.com/"],
+        ["non-conversation", "https://chatgpt.com/g/not-a-conversation"],
+      ] as const) {
+        const legacy = await makePriorJob(`t3-legacy-${label}`, "chatgpt", badUrl);
+        try {
+          const pf = await preflight.execute(`t3-pf-${label}`, { followUpJobId: legacy.job.id });
+          verifyOutput("oracle_preflight", pf);
+          assert.equal(pf.isError, true, label);
+          assert.equal((pf.structuredContent as { ready?: boolean }).ready, false, label);
+          assert.match(JSON.stringify(pf.structuredContent), /conversation URL/i, label);
+
+          const sub = await submit.execute(`t3-sub-${label}`, {
+            prompt: `Follow-up on ${label} URL`,
+            followUpJobId: legacy.job.id,
+          });
+          verifyOutput("oracle_submit", sub);
+          assert.equal(sub.isError, true, label);
+          assert.equal((sub.structuredContent as { code?: string }).code, "missing_chat_url", label);
+        } finally {
+          await cleanJobDir(legacy.job.id);
+        }
+      }
+    });
+
+    await t.test("Task 3 accepts valid ChatGPT /c/<id> URL and normalizes missing or stale conversationId", async () => {
+      const canonicalId = "69e6a8a5-f574-83e7-b58a-74ba1f8fc50d";
+      const validUrl = `https://chatgpt.com/c/${canonicalId}`;
+      for (const [label, priorConvId] of [
+        ["canonical", canonicalId],
+        ["missing", undefined],
+        ["stale", "stale-wrong-id"],
+      ] as const) {
+        const valid = await makePriorJob(`t3-valid-${label}`, "chatgpt", `${validUrl}?ref=home`, priorConvId);
+        let spawnedId: string | undefined;
+        try {
+          const pf = await preflight.execute(`t3-pf-${label}`, { followUpJobId: valid.job.id });
+          verifyOutput("oracle_preflight", pf);
+          assert.notEqual(pf.isError, true, label);
+          assert.equal((pf.structuredContent as { ready?: boolean }).ready, true, label);
+          assert.equal((pf.structuredContent as { chatUrl?: string }).chatUrl, validUrl, label);
+
+          const sub = await submit.execute(`t3-sub-${label}`, {
+            prompt: `Valid ChatGPT follow-up (${label})`,
+            followUpJobId: valid.job.id,
+          });
+          verifyOutput("oracle_submit", sub);
+          assert.notEqual(sub.isError, true, label);
+          assert.equal((sub.structuredContent as { chatUrl?: string }).chatUrl, validUrl, label);
+          spawnedId = (sub.structuredContent as { jobId: string }).jobId;
+          assert.equal(readJob(spawnedId)?.conversationId, canonicalId, label);
+        } finally {
+          if (spawnedId) {
+            await cancelJob(spawnedId);
+            await cleanJobDir(spawnedId);
+          }
+          await cleanJobDir(valid.job.id);
+        }
+      }
+    });
+
+    await t.test("Task 3 preserves non-ChatGPT (Grok) follow-up URL behavior", async () => {
+      const grokUrl = "https://grok.com/c/grok-t3-1";
+      const grokPrior = await makePriorJob("t3-valid-grok", "grok", grokUrl, "grok-t3-1");
+      let spawnedId: string | undefined;
+      try {
+        const pf = await preflight.execute("t3-pf-grok", { followUpJobId: grokPrior.job.id });
+        verifyOutput("oracle_preflight", pf);
+        assert.notEqual(pf.isError, true);
+        assert.equal((pf.structuredContent as { ready?: boolean }).ready, true);
+        assert.equal((pf.structuredContent as { chatUrl?: string }).chatUrl, grokUrl);
+
+        const sub = await submit.execute("t3-sub-grok", {
+          prompt: "Valid Grok follow-up",
+          followUpJobId: grokPrior.job.id,
+        });
+        verifyOutput("oracle_submit", sub);
+        assert.notEqual(sub.isError, true);
+        assert.equal((sub.structuredContent as { chatUrl?: string }).chatUrl, grokUrl);
+        spawnedId = (sub.structuredContent as { jobId: string }).jobId;
+      } finally {
+        if (spawnedId) {
+          await cancelJob(spawnedId);
+          await cleanJobDir(spawnedId);
+        }
+        await cleanJobDir(grokPrior.job.id);
+      }
+    });
+
     for (let i = 0; i < DEFAULT_ORACLE_CONFIG.browser.maxConcurrentJobs; i += 1) {
       const { job: qJob, jobDir: qDir } = await createJobRecord({
         provider: "chatgpt",

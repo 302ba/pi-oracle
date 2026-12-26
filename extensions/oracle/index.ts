@@ -367,6 +367,7 @@ export default function oracleExtension(pi: ExtensionAPI): void {
       const config = getConfig(ctx);
       let provider: OracleProvider;
       let followUpJob: OracleJob | undefined;
+      let followUpChatUrl: string | undefined;
 
       if (params.followUpJobId?.trim() && params.chatGptConversationId?.trim()) {
         const payload = {
@@ -415,11 +416,15 @@ export default function oracleExtension(pi: ExtensionAPI): void {
           };
         }
         followUpJob = lookup.job;
-        if (!followUpJob.chatUrl) {
+        const parsedFollowUpChatGpt =
+          followUpJob.provider === "chatgpt" && followUpJob.chatUrl
+            ? parseChatGptConversationTarget(followUpJob.chatUrl)
+            : undefined;
+        if (!followUpJob.chatUrl || (followUpJob.provider === "chatgpt" && !parsedFollowUpChatGpt)) {
           const payload = {
             ready: false,
             provider: followUpJob.provider,
-            blocker: `Prior job ${followUpJob.id.slice(0, 8)} has no saved provider conversation URL yet.`,
+            blocker: `Prior job ${followUpJob.id.slice(0, 8)} has no valid saved provider conversation URL yet.`,
             nextStep: "Wait for it to finish or start a fresh /oracle job.",
           };
           return {
@@ -429,6 +434,7 @@ export default function oracleExtension(pi: ExtensionAPI): void {
             isError: true,
           };
         }
+        followUpChatUrl = parsedFollowUpChatGpt?.chatUrl ?? followUpJob.chatUrl;
         if (params.provider && normalizeProvider(params.provider) !== followUpJob.provider) {
           const payload = {
             ready: false,
@@ -488,7 +494,7 @@ export default function oracleExtension(pi: ExtensionAPI): void {
         maxArchiveBytes: spec.maxArchiveBytes,
         browserSource: browserCmd.source,
         followUpJobId: followUpJob?.id,
-        chatUrl: followUpJob?.chatUrl,
+        chatUrl: followUpChatUrl,
         ...(blocker ? { blocker, nextStep } : {}),
       });
 
@@ -599,10 +605,14 @@ export default function oracleExtension(pi: ExtensionAPI): void {
           );
         }
         const prior = lookup.job;
-        if (!prior.chatUrl) {
+        const parsedFollowUpChatGpt =
+          prior.provider === "chatgpt" && prior.chatUrl
+            ? parseChatGptConversationTarget(prior.chatUrl)
+            : undefined;
+        if (!prior.chatUrl || (prior.provider === "chatgpt" && !parsedFollowUpChatGpt)) {
           const err = {
             code: "missing_chat_url",
-            message: `Prior job ${prior.id.slice(0, 8)} has no conversation URL yet (status: ${prior.status}).`,
+            message: `Prior job ${prior.id.slice(0, 8)} has no valid conversation URL yet (status: ${prior.status}).`,
           };
           return { content: [{ type: "text", text: err.message }], details: err, structuredContent: err, isError: true };
         }
@@ -615,8 +625,10 @@ export default function oracleExtension(pi: ExtensionAPI): void {
         }
         provider = prior.provider;
         followUpToJobId = prior.id;
-        chatUrl = prior.chatUrl;
-        conversationId = prior.conversationId;
+        chatUrl = parsedFollowUpChatGpt ? parsedFollowUpChatGpt.chatUrl : prior.chatUrl;
+        conversationId = parsedFollowUpChatGpt
+          ? parsedFollowUpChatGpt.conversationId
+          : prior.conversationId;
       } else if (params.chatGptConversationId) {
         provider = "chatgpt";
         const raw = params.chatGptConversationId.trim();

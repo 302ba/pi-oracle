@@ -17,6 +17,7 @@ import {
   isExcludedRelativePath,
 } from "../../extensions/oracle/archive.ts";
 import {
+  BrowserSession,
   agentBrowserEnv,
   ensureChromeInstalled,
   parseEvalOutput,
@@ -702,4 +703,85 @@ test("archive packs tar.zst and tar.gz, respects outer and nested .gitignore, ex
       }),
     /escapes project root/i,
   );
+});
+
+test("runAgentBrowser stdin transport and BrowserSession.evalRaw threshold work cross-platform", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "oracle-browser-stdin-"));
+  const prevBin = process.env.PI_ORACLE_AGENT_BROWSER_BIN;
+  const fakeBin = join(root, "fake-agent-browser.mjs");
+  const earlyExitBin = join(root, "early-exit.mjs");
+  await writeFile(
+    fakeBin,
+    `const chunks = [];
+for await (const chunk of process.stdin) chunks.push(chunk);
+const stdinText = Buffer.concat(chunks).toString("utf8");
+process.stdout.write(JSON.stringify({ argv: process.argv.slice(2), stdin: stdinText }));
+`,
+  );
+  await writeFile(earlyExitBin, `process.exit(0);\n`);
+  t.after(async () => {
+    if (prevBin === undefined) delete process.env.PI_ORACLE_AGENT_BROWSER_BIN;
+    else process.env.PI_ORACLE_AGENT_BROWSER_BIN = prevBin;
+    resetAgentBrowserCommandCache();
+    await rm(root, { recursive: true, force: true });
+  });
+
+  process.env.PI_ORACLE_AGENT_BROWSER_BIN = fakeBin;
+  resetAgentBrowserCommandCache();
+
+  // 1. No stdin supplied -> inline argv preserved and stdin closes cleanly with empty string.
+  const inlineRes = await runAgentBrowser(["--session", "s", "eval", "1+1"], { timeoutMs: 5_000 });
+  assert.deepEqual(JSON.parse(inlineRes.stdout), {
+    argv: ["--session", "s", "eval", "1+1"],
+    stdin: "",
+  });
+
+  // 2. Explicit UTF-8 payload > 40 KB -> exact byte-for-byte delivery with clean EOF.
+  const utf8Payload = `${"café — π — line  = 1\n".repeat(2_000)}END`;
+  assert.ok(utf8Payload.length > 40_000);
+  const stdinRes = await runAgentBrowser(["--session", "s", "eval", "--stdin"], {
+    stdin: utf8Payload,
+    timeoutMs: 5_000,
+  });
+  const stdinParsed = JSON.parse(stdinRes.stdout) as { argv: string[]; stdin: string };
+  assert.deepEqual(stdinParsed.argv, ["--session", "s", "eval", "--stdin"]);
+  assert.equal(stdinParsed.stdin, utf8Payload);
+
+  // 3 & 4. BrowserSession.evalRaw switches to --stdin strictly above 8,000 chars (exact boundary check).
+  const session = new BrowserSession("oracle-stdin-test");
+  const exactInlineJs = `(${JSON.stringify("x".repeat(8_000 - 4))})`;
+  assert.equal(exactInlineJs.length, 8_000);
+  const inlineBoundaryParsed = JSON.parse(await session.evalRaw(exactInlineJs, { timeoutMs: 5_000 })) as {
+    argv: string[];
+    stdin: string;
+  };
+  assert.deepEqual(inlineBoundaryParsed.argv, ["--session", "oracle-stdin-test", "eval", exactInlineJs]);
+  assert.equal(inlineBoundaryParsed.stdin, "");
+
+  const exactStdinJs = `(${JSON.stringify("y".repeat(8_001 - 4))})`;
+  assert.equal(exactStdinJs.length, 8_001);
+  const stdinBoundaryParsed = JSON.parse(await session.evalRaw(exactStdinJs, { timeoutMs: 5_000 })) as {
+    argv: string[];
+    stdin: string;
+  };
+  assert.deepEqual(stdinBoundaryParsed.argv, ["--session", "oracle-stdin-test", "eval", "--stdin"]);
+  assert.equal(stdinBoundaryParsed.stdin, exactStdinJs);
+
+  const largeJs = `(${JSON.stringify(`START\n${"  café — π  \n".repeat(3_500)}END`)})`;
+  assert.ok(largeJs.length > 40_000);
+  const largeParsed = JSON.parse(await session.evalRaw(largeJs, { timeoutMs: 5_000 })) as {
+    argv: string[];
+    stdin: string;
+  };
+  assert.deepEqual(largeParsed.argv, ["--session", "oracle-stdin-test", "eval", "--stdin"]);
+  assert.equal(largeParsed.stdin, largeJs);
+
+  // 5. Early-exit child ignoring a 128 KB stdin payload must not crash with unhandled EPIPE.
+  process.env.PI_ORACLE_AGENT_BROWSER_BIN = earlyExitBin;
+  resetAgentBrowserCommandCache();
+  const exitRes = await runAgentBrowser(["--session", "s", "eval", "--stdin"], {
+    stdin: "z".repeat(128 * 1024),
+    timeoutMs: 5_000,
+  });
+  assert.equal(exitRes.code, 0);
 });
